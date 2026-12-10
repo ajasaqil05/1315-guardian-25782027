@@ -1,0 +1,22 @@
+---
+# Golden State Policy - Autonomous Network Guardian
+# Ganti npm_xyz, IP loopback, VLAN ID (500 + N), dan syslog_server sesuai NPM & IP NAC Anda
+
+npm_xyz: "027"
+syslog_server: 10.0.137.223
+
+guardian:
+  poll_interval: 15
+  max_heal_attempts: 3
+
+router_policy:
+  loopback:
+    name: Loopback27
+    ip: 10.27.27.1
+    mask: 255.255.255.255
+    description: PROTECTED_BY_GUARDIAN_027
+
+switch_policy:
+  critical_vlan:
+    id: 527
+    name: GUARDIAN_027
