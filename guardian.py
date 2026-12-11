@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-Network Guardian (Part 1 - Watch Mode)
-Memantau konfigurasi 7 perangkat jaringan secara paralel dan mencatat hasilnya ke CSV.
+Network Guardian (COMPLETED)
+Memantau konfigurasi 7 perangkat jaringan secara paralel, auto-heal, catat CSV.
 """
 
 import csv
 import os
 import re
+import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -178,12 +179,40 @@ def poll_all(devices, policy):
         return [f.result() for f in futures]
 
 
+def run_ansible(hosts):
+    limit_str = ",".join(sorted(hosts))
+    cmd = [
+        "ansible-playbook",
+        "-i",
+        INVENTORY_FILE,
+        PLAYBOOK,
+        "--limit",
+        limit_str,
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        stdout = proc.stdout or ""
+        if "PLAY RECAP" in stdout:
+            recap = "PLAY RECAP" + stdout.split("PLAY RECAP")[-1].strip()
+        else:
+            recap = (stdout + "\n" + (proc.stderr or "")).strip()
+        return proc.returncode, recap
+
+    except subprocess.TimeoutExpired:
+        return 124, "TIMEOUT after 300s"
+
+
 def init_csv(csv_file):
     """Membuat file CSV baru beserta header jika file belum tersedia."""
     if not os.path.exists(csv_file):
         with open(csv_file, "w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             writer.writerow(CSV_HEADERS)
+
+
+def append_report(report_file, text):
+    with open(report_file, "a", encoding="utf-8") as f:
+        f.write(text)
 
 
 def main():
@@ -193,46 +222,140 @@ def main():
 
     xyz = str(policy["npm_xyz"])
     poll_interval = int(policy["guardian"]["poll_interval"])
+    max_heal_attempts = int(policy["guardian"]["max_heal_attempts"])
     csv_file = f"monitoring_log_{xyz}.csv"
+    report_file = f"incident_report_{xyz}.md"
     init_csv(csv_file)
 
     dev_names = ", ".join(d["name"] for d in devices)
     print(f"[GUARDIAN-{xyz}] monitoring {dev_names} every {poll_interval}s")
 
     cycle = 0
+    incident_open = False
+    incident_id = 0
+    incident_start = None
+    attempts = 0
+    escalated = False
+    previous_drifts = set()
+
     try:
         while True:
             cycle += 1
             cycle_start = time.time()
-            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            now_dt = datetime.now()
+            now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+            time_only = now_dt.strftime("%H:%M:%S")
             print(f"\n[{now_str}] === cycle {cycle} ===")
 
             # Polling semua perangkat secara bersamaan dan hitung durasinya
             results = poll_all(devices, policy)
             elapsed = time.time() - cycle_start
 
-            csv_rows = []
+            drifted_records = []
+            drifted_devices = set()
+            any_unreachable = False
+
             for res in results:
                 dev = res["device"]
                 if not res["reachable"]:
+                    any_unreachable = True
                     print(f"[UNREACHABLE] {dev}: {res['error']}")
-                    csv_rows.append(
-                        [now_str, cycle, dev, "CONN", "ssh", "reachable", "UNREACHABLE", "UNREACHABLE", "NONE"]
-                    )
                     continue
 
-                # Tampilkan status tiap pemeriksaan di terminal dan siapkan baris CSV
                 for code, item, expected, actual, status in res["checks"]:
                     if status == "COMPLIANT":
                         print(f"[OK]    {dev:<5} {code} {item}")
                     else:
                         print(f"[DRIFT] {dev:<5} {code} {item}: expected {expected}, actual {actual}")
-
-                    csv_rows.append(
-                        [now_str, cycle, dev, code, item, expected, actual, status, "NONE"]
-                    )
+                        drifted_records.append((dev,code, item, actual))
+                        drifted_devices.add(dev)
 
             print(f"polled {len(devices)} devices in {elapsed:.1f}s")
+
+            # --- PART 2: DECISION & AUTO-HEAL ---
+            drift_action = "NONE"
+            if drifted_records:
+                if not incident_open:
+                    incident_open = True
+                    incident_id += 1
+                    incident_start = time.time()
+                    attempts = 0
+                    escalated = False
+
+                    rows_md = "\n".join(
+                        f"| {d} | {c} | {it} | {act} |"
+                        for d, c, it, act in drifted_records)
+
+                    append_report(
+                        report_file, 
+                        f"\n## Incident #{incident_id} detected {now_str}\n"
+                        f"| Device | Code | Item | Actual |\n"
+                        f"| :--- | :--- | :--- | :--- |\n"
+                        f"{rows_md}\n",)
+
+                for d, c, _, _ in drifted_records:
+                    previous_drifts.add((d, c))
+
+                if attempts < max_heal_attempts:
+                    attempts += 1
+                    limit_list = sorted(drifted_devices)
+                    print(f"[AUTO-HEAL] attempt {attempts}/{max_heal_attempts}: {PLAYBOOK} --limit {','.join(limit_list)}")
+                    rc, recap = run_ansible(limit_list)
+                    print(recap)
+
+                    append_report(
+                        report_file,
+                        f"\n### Remediation attempt {attempts}\n"
+                        f"`--limit {','.join(limit_list)}` exit {rc}\n\n"
+                        f"```text\n{recap}\n```\n",
+                    )
+                    drift_action = "TRIGGER_ANSIBLE"
+
+                else:
+                    print("[ESCALATE] auto-heal limit reached, waiting for a human")
+                    if not escalated:
+                        escalated = True
+                        append_report(
+                            report_file,
+                            f"\n### Escalation ({now_str})\n"
+                            f"Still drifting after {max_heal_attempts} remediation attempts.\n",
+                        )
+                    drift_action = "ESCALATE_HUMAN"
+
+            elif incident_open and not any_unreachable:
+                recover_sec = int(round(time.time() - incident_start))
+                print(f"[RECOVERED] incident #{incident_id} closed, time to recover {recover_sec}s")
+                append_report(
+                    report_file,
+                    f"\n### Verified recovered ({time_only})\n"
+                    f"Time to recover: {recover_sec} s after {attempts}")
+                incident_open = False
+                drift_action = "VERIFIED_RECOVERED"
+
+            # --- BUAT BARIS CSV ---
+            csv_rows = []
+            for res in results:
+                dev = res["device"]
+                if not res["reachable"]:
+                    print(f"[UNREACHABLE] {dev}: {res['error']}")
+                    csv_rows.append([now_str, cycle, dev, "CONN", "ssh", "reachable", "UNREACHABLE", "UNREACHABLE", "NONE"])
+                    continue
+
+                # Tampilkan status tiap pemeriksaan di terminal dan siapkan baris CSV
+                for code, item, expected, actual, status in res["checks"]:
+                    if status == "DRIFT":
+                        row_action = drift_action
+                    elif drift_action == "VERIFIED_RECOVERED" and (dev, code) in previous_drifts:
+                        row_action = "VERIFIED_RECOVERED"
+                    else:
+                        row_action = "NONE"
+
+                    csv_rows.append(
+                        [now_str, cycle, dev, code, item, expected, actual, status, row_action]
+                    )
+
+            if drift_action == "VERIFIED_RECOVERED":
+                previous_drifts.clear()
 
             # Simpan hasil satu siklus ke file log CSV
             with open(csv_file, "a", newline="", encoding="utf-8") as f:
